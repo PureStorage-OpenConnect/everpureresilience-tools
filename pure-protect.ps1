@@ -40,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 # Capture full script content at top level (required for Invoke-Expression scenarios)
 $script:ScriptContent = $MyInvocation.MyCommand.ScriptBlock.ToString()
 
-$script:ScriptVersion = "2.34.0"
+$script:ScriptVersion = "2.35.0"
 $script:InstallPath = "C:\PureProtect\Scripts\configurator.ps1"
 $script:InstallDir = Split-Path -Parent $script:InstallPath
 $script:LogTimestampSuffix = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
@@ -49,6 +49,75 @@ $script:TaskName = "PureProtectConfigurator"
 $script:TaskPath = "\PureStorage\PureProtect"
 $script:CustomerScriptPath = Join-Path $script:InstallDir "post-failover.ps1"
 $script:UninstallInProgress = $false
+
+<#
+.SYNOPSIS
+    Lets only SYSTEM and Administrators change the Pure Protect folder that holds scripts SYSTEM
+    runs at startup, and everything below it. Users keep read and execute access.
+
+.DESCRIPTION
+    A folder created under the system drive root inherits "Authenticated Users: Modify", so any
+    local user could replace or add a script that SYSTEM runs. The lock is applied to the whole
+    top-level folder (C:\PureProtect or C:\EverpureResilience), not only to the script folder,
+    because a user who can rename a parent folder can put a folder of their own in its place. It
+    is applied again on every run, so a folder that a user made or changed earlier is taken back.
+#>
+function Invoke-Icacls {
+    & icacls.exe @args | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls $($args -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Protect-ScriptDirectory {
+    param([Parameter(Mandatory)][String]$Path)
+
+    $root = [System.IO.Path]::GetPathRoot($Path)
+    $topName = ($Path.Substring($root.Length) -split '\\')[0]
+    if ($topName -notin @('PureProtect', 'EverpureResilience')) {
+        throw "Refusing to change access rights of '$Path': it is not in a Pure Protect folder"
+    }
+    $top = Join-Path $root $topName
+
+    # A link here would send the changes below to the folder it points to: remove the link only.
+    $item = Get-Item -LiteralPath $top -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Write-Host "[Protect] Removing link at $top"
+        [System.IO.Directory]::Delete($top)
+    }
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+
+    $system = '*S-1-5-18'
+    $admins = '*S-1-5-32-544'
+    $users = '*S-1-5-32-545'
+    # First the top folder: owner (an owner can always change access rights), then only the three
+    # entries below, not inherited. /L acts on a link itself, not on the folder it points to.
+    Invoke-Icacls $top /setowner $admins /C /L /Q
+    Invoke-Icacls $top /reset /C /L /Q
+    Invoke-Icacls $top /inheritance:r /grant:r "${system}:(OI)(CI)F" "${admins}:(OI)(CI)F" "${users}:(OI)(CI)RX" /C /L /Q
+
+    # Then one level at a time, never with icacls /T, which goes through links inside the tree.
+    # A folder is listed only after it is locked, so no new link can appear in it after the check.
+    $dirs = New-Object System.Collections.Generic.Queue[string]
+    $dirs.Enqueue($top)
+    while ($dirs.Count -gt 0) {
+        $dir = $dirs.Dequeue()
+        foreach ($link in @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint })) {
+            Write-Host "[Protect] Removing link at $($link.FullName)"
+            if ($link.PSIsContainer) { [System.IO.Directory]::Delete($link.FullName) } else { [System.IO.File]::Delete($link.FullName) }
+        }
+        if (@(Get-ChildItem -LiteralPath $dir -Force).Count -eq 0) {
+            continue
+        }
+        Invoke-Icacls "$dir\*" /setowner $admins /C /L /Q
+        Invoke-Icacls "$dir\*" /reset /C /L /Q
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Directory -Force)) {
+            $dirs.Enqueue($child.FullName)
+        }
+    }
+    Write-Host "[Protect] Only SYSTEM and Administrators can change $top"
+}
+
 
 # ===========================================================================================
 # Transcript Logging
@@ -1495,6 +1564,11 @@ if ($Uninstall) {
 }
 Initialize-ExecutionTracking
 Test-AdminPrivileges
+try {
+    Protect-ScriptDirectory -Path $script:InstallDir
+} catch {
+    Exit-WithError -ExitCode 1 -ErrorMessage "[Protect] Failed to restrict access to $($script:InstallDir): $($_.Exception.Message)"
+}
 Invoke-Installation
 Report-CustomerScriptExistence
 $nics = @(Get-NicData)
