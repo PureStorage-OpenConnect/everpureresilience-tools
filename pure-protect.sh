@@ -26,7 +26,7 @@ IFS=$IFS, # adds comma as delimiter character for splitting DNS addresses
 # ===========================================================================================
 # Installation & Scheduling Configuration
 # ===========================================================================================
-SCRIPT_VERSION="2.35.0"
+SCRIPT_VERSION="2.37.0"
 INSTALL_PATH="/usr/local/pureprotect/scripts/configurator.sh"
 INSTALL_DIR=$(dirname "$INSTALL_PATH")
 SERVICE_NAME="pureprotect-configurator.service"
@@ -301,6 +301,20 @@ complete_execution() {
 
 NETWORK_CONFIG_PRESENT=false
 
+# Any process in the guest, also one without root, can set guestinfo keys. The values reach bash
+# arithmetic, sed expressions and ifcfg files that the network scripts source as root, so accept
+# only the formats that the recovery workflow writes: a MAC address, an IPv4 address with prefix,
+# an optional IPv4 gateway and optional comma-separated IPv4 DNS servers.
+is_valid_nic_data() {
+  local mac="$1" ip="$2" gateway="$3" dns="$4"
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  local ipv4="$octet\.$octet\.$octet\.$octet"
+  [[ "$mac" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] &&
+    [[ "$ip" =~ ^$ipv4/([0-9]|[12][0-9]|3[0-2])$ ]] &&
+    [[ -z "$gateway" || "$gateway" =~ ^$ipv4$ ]] &&
+    [[ -z "$dns" || "$dns" =~ ^$ipv4(,$ipv4)*$ ]]
+}
+
 init_nic_data() {
   local nic_count
   nic_count=$(get_guest_info "network.nicCount")
@@ -320,6 +334,14 @@ init_nic_data() {
   if [[ "$nic_count" == "0" ]]; then
     log_message "[Network configuration] No network configuration will be performed in this run"
     report_network_result "17" "Network configuration was skipped because the script did not detect any network properties on this VM"
+    NETWORK_CONFIG_PRESENT=false
+    return
+  fi
+  # A VM has at most 10 network adapters. Never use the raw value in arithmetic: bash evaluates
+  # a variable in an arithmetic expression as an expression, which can run commands.
+  if [[ ! "$nic_count" =~ ^([1-9]|10)$ ]]; then
+    log_message "[Network configuration] Invalid NIC count: $(printf '%q' "$nic_count")"
+    report_network_result "13" "Network configuration was not applied because the NIC count property is not a number from 1 to 10"
     NETWORK_CONFIG_PRESENT=false
     return
   fi
@@ -345,6 +367,13 @@ init_nic_data() {
     ip=$(get_guest_info "network.nic.$i.ip")
     gateway=$(get_guest_info "network.nic.$i.gateway")
     dns=$(get_guest_info "network.nic.$i.dns")
+
+    if ! is_valid_nic_data "$mac" "$ip" "$gateway" "$dns"; then
+      log_message "[Network configuration] Invalid properties of NIC $i: MAC=$(printf '%q' "$mac"), IP=$(printf '%q' "$ip"), Gateway=$(printf '%q' "$gateway"), DNS=$(printf '%q' "$dns")"
+      report_network_result "13" "Network configuration was not applied because the properties of NIC $i are not a valid MAC address, IPv4 address with prefix, gateway and DNS servers"
+      NETWORK_CONFIG_PRESENT=false
+      return
+    fi
 
     NIC_MACS+=("$mac")
     NIC_PCI_SLOTS+=("$pci_slot")

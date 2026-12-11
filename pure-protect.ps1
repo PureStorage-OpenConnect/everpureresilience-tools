@@ -40,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 # Capture full script content at top level (required for Invoke-Expression scenarios)
 $script:ScriptContent = $MyInvocation.MyCommand.ScriptBlock.ToString()
 
-$script:ScriptVersion = "2.35.0"
+$script:ScriptVersion = "2.37.0"
 $script:InstallPath = "C:\PureProtect\Scripts\configurator.ps1"
 $script:InstallDir = Split-Path -Parent $script:InstallPath
 $script:LogTimestampSuffix = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
